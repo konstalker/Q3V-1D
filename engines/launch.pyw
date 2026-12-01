@@ -56,6 +56,7 @@ if __name__ == "__main__":
         
     except Exception as error:
         from base_methods import show_error
+        from upd_tools import update
         
         message = f"{type(error).__name__}: {error}"
     

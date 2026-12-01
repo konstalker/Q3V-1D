@@ -120,7 +120,7 @@ def downloader(file_url, file_path, file_name, skip=False, max_attempts=10):
 
         except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException, OSError) as e:
             attempt += 1
-            print('[warning] Network issue: {}. Retrying {}/{...}'.format(e, attempt, max_attempts))
+            print('[warning] Network issue: {}. Retrying {}/{}'.format(e, attempt, max_attempts))
             time.sleep(1)
 
     print('[warning] Failed to download {} after {} attempts'.format(file_name, max_attempts))
