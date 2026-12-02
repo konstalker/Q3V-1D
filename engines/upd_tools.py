@@ -6,6 +6,7 @@ import json
 import urllib.request
 import urllib.error
 import time
+from PyQt6.QtWidgets import QApplication
 
 from shutil import rmtree
 
@@ -225,7 +226,7 @@ def update(repo_name, repare=False):
             else:
                 os.system("chmod +x ./python/setup_python.sh")
                 subprocess.Popen(["./python/setup_python.sh", "./launch.pyw", "upd"])
-            sys.exit(0)
+            QApplication.instance().quit()
 
     except Exception as e:
         print('[error] installation failed: {}'.format(e))
