@@ -103,42 +103,54 @@ def get_version(repo_name):
     """Get the version string for a repo."""
     modlist = get_modlist()
     if not modlist:
-        return "0"  # Always string
+        return "0"
 
     entry = modlist[repo_name]
     version_type = entry.get("version_type")
-    version = entry.get("version")
+    new_version = entry.get("version")  # URL/git repo / static string from config
+    current_version = bmod_conf[repo_name]  # already installed on disk
 
     if version_type == "url":
-        if not check_url(furl(version)):
-            print('[warning] {}: version_type is "url", but "version" ({}) is not reachable'.format(repo_name, furl(version)))
-            version = str(furl(version))  # Always string
-            return str(version)
+        # Check reachability first (HEAD request, 5s timeout)
+        if not check_url(furl(new_version)):
+            print('[warning] {}: url {} is not reachable'.format(repo_name, furl(new_version)))
+            return current_version
 
-        dt.downloader(version, './temp_files/', 'version.txt')
+        # Download version.txt from the URL
+        downloaded_path = dt.downloader(new_version, './temp_files/', 'version.txt')
+        if not downloaded_path:
+            print('[warning] {}: download of {} failed'.format(repo_name, new_version))
+            return current_version  # keep using installed version
 
-        with open('./temp_files/version.txt', 'r') as file:
-            version = str(file.read().rstrip())  # Always string
+        try:
+            with open('./temp_files/version.txt', 'r') as f:
+                new_version = str(f.read().rstrip())
+        except OSError as e:
+            print('[warning] {}: could not read downloaded file: {}'.format(repo_name, e))
+            return current_version
 
     elif version_type == "git":
-        repo = version
-        if not repo:
-            print('[warning] {}: version_type is "git", but "version" ({}) is missing'.format(repo_name, repo))
-            version = '1'
+        repo_url = new_version  # the git repository URL in config
+        if not repo_url:
+            print('[warning] {}: version_type is "git" but no url'.format(repo_name))
+            new_version = None  # signal: use fallback below
         else:
-            git_hash = get_git_hash(repo)
-            if git_hash:
-                version = str(git_hash)  # hash is string
+            hash_result = get_git_hash(repo_url)
+            if hash_result:
+                new_version = str(hash_result)  # latest commit sha as string
             else:
-                version = '0'  # fallback as string
+                print('[warning] {}: git fetch failed'.format(repo_name))
+                new_version = None  # signal: use fallback below
 
     elif version_type == "version":
+        # Static semantic version from config (e.g. "2.1") — no network needed.
         pass
 
     else:
         print('[warning] {}: unknown version_type "{}"'.format(repo_name, version_type))
 
-    return str(version) if version is not None else '0'  # Всегда строка
+    # If anything went wrong and we still don't have a value, use installed one
+    return str(new_version) if new_version is not None else current_version
 
 def get_updates():
     """Return a list of mods that need updating."""
