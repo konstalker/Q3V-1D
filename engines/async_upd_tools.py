@@ -1,37 +1,53 @@
-import sys
+"""Backwards-compatible QThread shims over the service layer.
+
+The GUI now uses :class:`task_manager.TaskManager`, but these classes
+keep their old public API (``AutoUpdate()``, ``Update(repo_name)``,
+``Remove(repo_name)``, ``result_ready(bool)``) for any external callers.
+Unlike the originals they report failure honestly: ``result_ready``
+emits ``False`` (and ``failed(str)`` fires) when the operation raised,
+instead of unconditionally emitting ``True``.
+"""
+
+import traceback
+
 from PyQt6 import QtCore
 
-from upd_tools import *
-from base_methods import *
+import upd_tools
 
 
-
-class AutoUpdate(QtCore.QThread):
+class _Base(QtCore.QThread):
     result_ready = QtCore.pyqtSignal(bool)
+    failed = QtCore.pyqtSignal(str)
 
-    def run(self):
-        forupd = get_updates()
-        autoupdate()
+    def _run_guarded(self, fn):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.failed.emit(f"{type(e).__name__}: {e}")
+            self.result_ready.emit(False)
+            return
         self.result_ready.emit(True)
 
-class Update(QtCore.QThread):
-    result_ready = QtCore.pyqtSignal(bool)
-    
-    def __init__(self, repo_name):
+
+class AutoUpdate(_Base):
+    def run(self):
+        self._run_guarded(lambda: upd_tools.autoupdate())
+
+
+class Update(_Base):
+    def __init__(self, repo_name, parent=None):
+        super().__init__(parent)
         self.repo_name = repo_name
-        super().__init__()
 
     def run(self):
-        update(self.repo_name)
-        self.result_ready.emit(True)
+        self._run_guarded(lambda: upd_tools.update(self.repo_name))
 
-class Remove(QtCore.QThread):
-    result_ready = QtCore.pyqtSignal(bool)
-    
-    def __init__(self, repo_name):
+
+class Remove(_Base):
+    def __init__(self, repo_name, parent=None):
+        super().__init__(parent)
         self.repo_name = repo_name
-        super().__init__()
 
     def run(self):
-        remove(self.repo_name)
-        self.result_ready.emit(True)
+        self._run_guarded(lambda: upd_tools.remove(self.repo_name))

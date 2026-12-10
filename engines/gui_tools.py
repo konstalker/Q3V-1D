@@ -14,10 +14,14 @@ from PyQt6.QtCore import pyqtSignal, QTimer
 from PyQt6.QtGui import QIcon, QTextCursor, QPixmap, QPalette, QBrush, QPainter, QColor
 from PyQt6.QtGui import QFontDatabase
 
-from base_methods import *
-from upd_tools import *
-from bmods_tools import *
+import os
+import shutil
+
+from base_methods import launch
+from bmods_tools import bmod_conf
 import async_upd_tools as aut
+import upd_tools
+from task_manager import TaskManager
 
 def load_tab_icon(path, size=32, counter_rotate=90):
     pixmap = QtGui.QPixmap(path).scaled(
@@ -485,23 +489,22 @@ class ModTableWidget(QtWidgets.QTableWidget):
 
     def on_mod_button_clicked(self, row):
         """Обработчик кнопки по умолчанию: печатает имя мода и
-        испускает сигнал mod_button_clicked(row, mod_name)."""
+        испускает сигнал mod_button_clicked(row, mod_name).
+        Реальная работа уходит в TaskManager главного окна (фон, с
+        прогрессом/отменой); прямой QThread-fallback — только если
+        таблица используется без окна (автономно)."""
         name_item = self.item(row, 0)
         mod_name = name_item.text() if name_item else f"row {row}"
-        if mod_name == 'scripts':
-            self.window.open_terminal()
+        window = self.window
+        if window is not None and hasattr(window, "submit_mod_operation"):
+            window.submit_mod_operation(mod_name)
+        elif mod_name == 'scripts' or mod_name not in bmod_conf:
             self.operation = aut.Update(mod_name)
-            self.operation.finished.connect(lambda: (self.populate(get_modlist()), self.window.close_terminal()))
-            self.operation.start()
-        elif mod_name in bmod_conf:
-            self.window.open_terminal()
-            self.operation = aut.Remove(mod_name)
-            self.operation.finished.connect(lambda: (self.populate(get_modlist()), self.window.close_terminal()))
+            self.operation.finished.connect(lambda: self.populate(upd_tools.get_modlist_cached() or {}))
             self.operation.start()
         else:
-            self.window.open_terminal()
-            self.operation = aut.Update(mod_name)
-            self.operation.finished.connect(lambda: (self.populate(get_modlist()), self.window.close_terminal()))
+            self.operation = aut.Remove(mod_name)
+            self.operation.finished.connect(lambda: self.populate(upd_tools.get_modlist_cached() or {}))
             self.operation.start()
         self.mod_button_clicked.emit(row, mod_name)
 
@@ -719,6 +722,110 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.icon = QIcon("./icons/b3.png")
         self.setWindowIcon(self.icon)
 
+        # --- background work via TaskManager (QThreadPool + signals) ---
+        # The GUI thread never does network/disk I/O itself: update
+        # checks, installs, removals and autoupdate run as pool tasks
+        # and report back through queued Qt signals.
+        self._need_update = False
+        self._task_kinds = {}  # task_id -> kind
+        self.task_manager = TaskManager(max_threads=4, parent=self)
+        self.task_manager.log_message.connect(
+            lambda msg: self.terminal.write(msg if msg.endswith("\n") else msg + "\n")
+        )
+        self.task_manager.task_finished.connect(self._on_task_finished)
+        # Single clicked-connection for the main button, dispatched by
+        # state (the old upd_status() connected a new handler on every
+        # call, so one click eventually fired launch/update many times).
+        self.pushButton.clicked.connect(self._on_main_button_clicked)
+
+    # -- TaskManager plumbing -------------------------------------------
+
+    def _submit(self, kind, label, fn):
+        task_id = self.task_manager.submit(label, fn)
+        self._task_kinds[task_id] = kind
+        return task_id
+
+    def _on_main_button_clicked(self):
+        if self._need_update:
+            self.start_update()
+        else:
+            self.launch()
+
+    def check_updates_async(self):
+        """Background modlist fetch + parallel update check."""
+        if self.task_manager.has_running("check-updates"):
+            return
+
+        def fn(progress_cb, cancel_event, log_cb):
+            modlist = upd_tools.get_modlist()
+            if not modlist:
+                raise upd_tools.ModlistError("Не удалось загрузить список модов")
+            updates = upd_tools.get_updates(
+                modlist, progress_cb=progress_cb,
+                cancel_event=cancel_event, log_cb=log_cb,
+            )
+            return (bool(updates), modlist)
+
+        self._submit("check", "check-updates", fn)
+
+    def start_first_launch(self):
+        """Background first-run bootstrap (base files + autoupdate)."""
+        if self.task_manager.has_running("first-launch"):
+            return
+
+        def fn(progress_cb, cancel_event, log_cb):
+            return upd_tools.first_launch(
+                progress_cb=progress_cb, cancel_event=cancel_event, log_cb=log_cb
+            )
+
+        self._submit("first_launch", "first-launch", fn)
+
+    def submit_mod_operation(self, mod_name):
+        """Install (or remove) one mod in the background, terminal open."""
+        kind = "remove" if (mod_name in bmod_conf and mod_name != "scripts") else "install"
+        label = f"{kind}:{mod_name}"
+        if self.task_manager.has_running(label):
+            ToastNotification.show_info(self.centralwidget, f"{mod_name}: операция уже выполняется")
+            return
+        self.open_terminal()
+        if kind == "remove":
+            fn = lambda p, c, l: upd_tools.remove(mod_name, progress_cb=p, cancel_event=c, log_cb=l)
+        else:
+            fn = lambda p, c, l: upd_tools.update(mod_name, progress_cb=p, cancel_event=c, log_cb=l)
+        self._submit(kind, label, fn)
+
+    def _on_task_finished(self, task_id, ok, error, result):
+        kind = self._task_kinds.pop(task_id, "")
+        if kind == "check":
+            if ok and result:
+                need_update, modlist = result
+                self.upd_status(need_update, modlist)
+            else:
+                self.upd_status(False, {})
+                ToastNotification.show_warning(
+                    self.centralwidget,
+                    error or "Не удалось загрузить список модов",
+                )
+            return
+
+        self.close_terminal()
+        if kind == "autoupdate":
+            if not ok:
+                ToastNotification.show_error(self.centralwidget, error or "Update failed")
+            self.upd_status(False)
+        elif kind in ("install", "remove"):
+            self.tableWidget.populate(upd_tools.get_modlist_cached() or {})
+            if not ok:
+                ToastNotification.show_error(self.centralwidget, error or "Operation failed")
+        elif kind == "first_launch":
+            modlist = upd_tools.get_modlist_cached()
+            if modlist:
+                self.upd_status(False, modlist)
+                if not ok:
+                    ToastNotification.show_error(self.centralwidget, error or "First launch failed")
+            else:
+                self.qerror('Internet connection error.')
+
     def _center_on_screen(self):
         screen = QApplication.primaryScreen()
         screen_geometry = screen.availableGeometry()
@@ -748,32 +855,41 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def closeEvent(self, a0: QtGui.QCloseEvent | None) -> None:
         try:
+            self.task_manager.cancel_all()
+            self.task_manager.wait_for_done(3000)
+        except Exception:
+            pass
+        try:
             shutil.rmtree("./temp_files/")
         except Exception:
             pass
         return super().closeEvent(a0)
 
-    def upd_status(self, need_update):
+    def upd_status(self, need_update, modlist=None):
         _translate = QtCore.QCoreApplication.translate
-        if not os.path.exists('./temp_files/modlist.json'):
-            self.tableWidget.populate({})
-        else:
-            self.tableWidget.populate(get_modlist())
-        
+        if modlist is None:
+            # Memory-cached modlist only -- never network on the GUI thread.
+            modlist = upd_tools.get_modlist_cached() or {}
+        self.tableWidget.populate(modlist)
+        self._need_update = bool(need_update)
         if need_update:
             self.pushButton.setText(_translate("MainWindow", "Update"))
-            self.pushButton.setEnabled(True)
-            self.pushButton.clicked.connect(self.start_update)
         else:
             self.pushButton.setText(_translate("MainWindow", "Launch"))
-            self.pushButton.setEnabled(True)
-            self.pushButton.clicked.connect(self.launch)
+        self.pushButton.setEnabled(True)
 
     def start_update(self):
+        if self.task_manager.has_running("autoupdate"):
+            return
         self.open_terminal()
-        self.update_thread = aut.AutoUpdate()
-        self.update_thread.finished.connect(lambda: (self.close_terminal(), self.upd_status(False)))
-        self.update_thread.start()
+        self.pushButton.setEnabled(False)
+
+        def fn(progress_cb, cancel_event, log_cb):
+            return upd_tools.autoupdate(
+                progress_cb=progress_cb, cancel_event=cancel_event, log_cb=log_cb
+            )
+
+        self._submit("autoupdate", "autoupdate", fn)
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

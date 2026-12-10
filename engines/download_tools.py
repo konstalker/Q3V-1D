@@ -1,254 +1,413 @@
-import shutil
-from socket import timeout
-from base_methods import *
+"""Downloading/installing files described by ``.dconf`` configs.
 
-from sys import argv
-import zipfile
-from shutil import rmtree
+.dconf format (unchanged)::
+
+    f;<name>;<url>;<dest_dir>
+    a;<archive_name>;<url>;<src_in_zip>;<dest_dir>;<src2>;<dest2>;...
+
+New implementation vs. the original:
+
+* Every URL goes through :mod:`download_cache` -- the same URL referenced
+  by several mods (or several times in one .dconf) is fetched **once**,
+  concurrently-safe, and reused across launches.
+* Entries of a .dconf download **in parallel** (bounded thread pool).
+* Archives are extracted member-by-member, streaming only the wanted
+  members straight to their destinations.  No more ``extractall`` into a
+  shared ``./temp_files/<name>dir`` (which also used to ``rmtree`` the
+  whole ``temp_files`` -- taking ``modlist.json`` and other mods' work
+  with it).  Each file lands via a temp file + atomic replace, and zip
+  members that would escape their destination (``../``) are rejected.
+* ``wanted_paths`` filtering happens before any network traffic: an
+  archive with no needed files is not downloaded at all.
+* Cancellation (``threading.Event``) and progress callbacks are honoured
+  throughout; failures raise :class:`download_cache.DownloadError`
+  instead of being printed and swallowed (compat shims below preserve
+  the old return-``None`` contract for ``downloader``).
+
+Directory entries in archives use ``cp -r`` semantics: pair
+``(src_dir, dest_dir)`` installs to ``dest_dir/<basename(src_dir)>/...``
+-- the same path computation the old ``wanted_paths`` filter and the
+legacy remover used.
+"""
 
 import os
-import time
-import urllib.request
-import urllib.error
-import http.client
-from math import floor
+import shutil
+import tempfile
+import threading
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+import download_cache
+from base_methods import caption, furl
+
+__all__ = [
+    "ArchiveEntry",
+    "FileEntry",
+    "parse_dconf",
+    "parse_dconf_text",
+    "download",
+    "downloader",
+    "unziper",
+    "extract_archive",
+    "fetch_to",
+]
+
+DEFAULT_WORKERS = 4
 
 
-def downloader(file_url, file_path, file_name, skip=False, max_attempts=10):
+@dataclass
+class FileEntry:
+    name: str
+    url: str
+    dest_dir: str
 
-    file_url = furl(file_url)
-
-    full_path = os.path.join(file_path, file_name)
-    os.makedirs(file_path, exist_ok=True)
-
-    print('[info] Downloading {}'.format(file_name))
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-    attempt = 0
-    chunk_size = 16384
-    timeout = 5
-
-    while attempt < max_attempts:
-        try:
-            total_length = None
-
-            # 1. Quickly get file size via HEAD request (without downloading body)
-            try:
-                head_req = urllib.request.Request(file_url, headers=headers, method='HEAD')
-                with urllib.request.urlopen(head_req, timeout=timeout) as resp:
-                    total_length = resp.info().get('Content-Length')
-                    if total_length is not None:
-                        total_length = int(total_length)
-            except Exception:
-                total_length = -1
-
-            # 2. Проверяем, скачан ли уже файл полностью
-            if skip and total_length and os.path.exists(full_path):
-                if os.path.getsize(full_path) == total_length:
-                    print('[info] {} already exists and is complete'.format(file_name))
-                    return full_path
-            else:
-                # File not fully downloaded yet
-                pass
-
-            # 3. Настраиваем докачку (Range Request)
-            downloaded = 0
-            write_mode = 'wb'
-            req_headers = headers.copy()
-
-            if skip and os.path.exists(full_path):
-                downloaded = os.path.getsize(full_path)
-                if downloaded > 0:
-                    req_headers['Range'] = f'bytes={downloaded}-'
-                    write_mode = 'ab'
-
-            req = urllib.request.Request(file_url, headers=req_headers)
-
-            # 4. Main data request
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                status = response.getcode()
-
-                # Handle corruption protection
-                if write_mode == 'ab' and status != 206:
-                    write_mode = 'wb'
-                    downloaded = 0
-
-                # If no size from HEAD request, get it from current response
-                if total_length is None or status == 206 or total_length == 0:
-                    content_len = response.info().get('Content-Length')
-                    if content_len is not None:
-                        total_length = downloaded + int(content_len) if status == 206 else int(content_len)
-
-                # If size still unknown, set default placeholder
-                if total_length is None or total_length <= 0:
-                    total_length = None
-
-                percent = 0
-
-                with open(full_path, write_mode) as out_file:
-                    while True:
-                        try:
-                            # Read data in chunks
-                            chunk = response.read(chunk_size)
-                        except http.client.IncompleteRead as e:
-                            # If connection dropped mid-transfer, save what we have
-                            chunk = e.partial
-
-                        if not chunk:
-                            break
-
-                        out_file.write(chunk)
-                        downloaded += len(chunk)
-
-                        # Display progress bar
-                        if total_length:
-                            last_percent = percent
-                            percent = int((downloaded / total_length) * 100)
-                            if last_percent != percent:
-                                mb_total = total_length // 1048576
-                                bar = '#' * int(percent / 5)
-                                spaces = ' ' * (20 - int(percent / 5))
-                                print(f"\r[{bar}{spaces}] {percent}% ({mb_total} MB)   ", end='', flush=True)
-                        else:
-                            print(f'\rDownloaded: {downloaded// 1048576}MB', end='')
-
-                # Check integrity of downloaded file by size
-                if total_length is None or downloaded >= total_length:
-                    print('[info] Downloaded successfully')
-                    return full_path
-                else:
-                    raise Exception("Connection closed prematurely (size mismatch).")
-
-        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException, OSError) as e:
-            attempt += 1
-            print('[warning] Network issue: {}. Retrying {}/{}'.format(e, attempt, max_attempts))
-            time.sleep(1)
-
-    print('[warning] Failed to download {} after {} attempts'.format(file_name, max_attempts))
-    return None
+    @property
+    def dest_path(self):
+        return os.path.normpath(os.path.join(self.dest_dir, self.name))
 
 
-def unziper(file_url, name, file_paths=[], skip=False, wanted_paths=None):
-    """wanted_paths: если задан (set нормализованных путей назначения) —
-    обрабатываются только те записи из file_paths, чей путь назначения
-    в него входит. Остальные пропускаются без сети и без распаковки."""
+@dataclass
+class ArchiveEntry:
+    name: str
+    url: str
+    pairs: list = field(default_factory=list)  # [(src_in_zip, dest_dir), ...]
 
-    file_url = furl(file_url)
 
-    installed = []
+# ---------------------------------------------------------------------------
+# .dconf parsing
+# ---------------------------------------------------------------------------
 
-    if wanted_paths is not None:
-        file_paths = [
-            fp for fp in file_paths
-            if os.path.normpath(os.path.join(fp[1], os.path.basename(fp[0]))) in wanted_paths
-        ]
-        if not file_paths:
-            print('[skip] {}: no files needed, skipping archive download'.format(name))
-            return installed
-
-    if os.path.exists("./cache/" + name) and not skip:
-        os.remove("./cache/" + name)
-
-    if not os.path.exists("./temp_files"):
-        os.mkdir("./temp_files")
-
-    if not os.path.exists("./cache"):
-        os.mkdir("./cache")
-
-    downloader(file_url, "./cache/", name, skip=True)
-
-    with zipfile.ZipFile(f"./cache/{name}", 'r') as zip_ref:
-        zip_ref.extractall(f"./temp_files/{name}dir")
-
-    for file_path in file_paths:
-        temp_name = furl(f"./temp_files/{name}dir/{file_path[0]}")
-        dest = file_path[1]
-
-        assert os.path.exists(temp_name), f"No such file or directory: {temp_name}"
-
-        if os.path.isfile(temp_name):
-            print(temp_name)
-            shutil.copy(temp_name, dest)
-            dest_file = os.path.join(dest, os.path.basename(temp_name))
-            installed.append(os.path.normpath(dest_file))
+def parse_dconf_text(text):
+    """Parse .dconf content into FileEntry/ArchiveEntry objects."""
+    entries = []
+    for line in text.split("\n"):
+        if ";" not in line:
+            continue
+        arr = line.split(";")
+        kind = arr[0]
+        if kind == "f":
+            # f;name;url;dest_dir
+            entries.append(FileEntry(name=arr[1], url=arr[2], dest_dir=arr[3]))
+        elif kind == "a":
+            # a;name;url;src;dest;src;dest;...
+            pairs = [(src, dest) for src, dest in zip(arr[3::2], arr[4::2])]
+            entries.append(ArchiveEntry(name=arr[1], url=arr[2], pairs=pairs))
         else:
-            # dest мог остаться от предыдущей установки/обновления этого же мода —
-            # copytree падает, если директория назначения уже существует
-            if os.path.exists(dest):
-                shutil.rmtree(dest)
-            shutil.copytree(temp_name, dest)
-            installed.extend(
-                os.path.normpath(dest.rstrip('/') + p)
-                for p in get_relative_paths(dest)
-            )
+            raise TypeError(f"Incorrect datatype: {kind} in {arr[1] if len(arr) > 1 else '?'}")
+    return entries
 
+
+def parse_dconf(conf_file):
+    with open(conf_file, "r") as f:
+        return parse_dconf_text(f.read())
+
+
+def _pair_dest(src, dest_dir):
+    """Destination path for a (src, dest_dir) archive pair (file or dir)."""
+    return os.path.normpath(os.path.join(dest_dir, os.path.basename(src.rstrip("/"))))
+
+
+def _pair_needed(src, dest_dir, wanted_paths):
+    """True if any wanted path is at/under this pair's destination."""
+    if wanted_paths is None:
+        return True
+    dest = _pair_dest(src, dest_dir).replace("\\", "/")
+    for wanted in wanted_paths:
+        w = wanted.replace("\\", "/")
+        if w == dest or w.startswith(dest + "/"):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Atomic file copy from the cache
+# ---------------------------------------------------------------------------
+
+def _copy_atomic(src_path, dest_path):
+    dest_dir = os.path.dirname(os.path.abspath(dest_path))
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dest_dir, prefix=".q3v-", suffix=".tmp")
     try:
-        rmtree("./temp_files")
-    except Exception:
-        pass
+        with os.fdopen(fd, "wb") as out, open(src_path, "rb") as inp:
+            shutil.copyfileobj(inp, out, length=256 * 1024)
+            out.flush()
+            try:
+                os.fsync(out.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, dest_path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return dest_path
 
+
+def fetch_to(url, dest_path, *, skip=True, progress_cb=None, cancel_event=None):
+    """Ensure *url* is cached, then atomically copy it to *dest_path*."""
+    asset = download_cache.ensure_asset(
+        furl(url),
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        fresh=not skip,
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    return _copy_atomic(asset, dest_path)
+
+
+# ---------------------------------------------------------------------------
+# Archive extraction (streaming, wanted-only, zip-slip safe)
+# ---------------------------------------------------------------------------
+
+def _safe_dest(dest_root, rel_path):
+    """Join *rel_path* under *dest_root*, rejecting escapes."""
+    root = os.path.abspath(dest_root)
+    dest = os.path.abspath(os.path.join(root, rel_path))
+    if dest != root and not dest.startswith(root + os.sep):
+        raise download_cache.DownloadError(f"unsafe path in archive: {rel_path!r}")
+    return dest
+
+
+def extract_archive(asset_path, pairs, wanted_paths=None, cancel_event=None):
+    """Extract *pairs* [(src, dest_dir)] from the zip at *asset_path*.
+
+    Returns the list of installed destination paths (normalized).
+    Only members covered by *pairs* (and *wanted_paths*, if given) are
+    read from the archive at all.
+    """
+    installed = []
+    with zipfile.ZipFile(asset_path, "r") as zf:
+        names = zf.namelist()
+        for src, dest_dir in pairs:
+            if cancel_event is not None and cancel_event.is_set():
+                raise download_cache.DownloadCancelled("download cancelled")
+            if not _pair_needed(src, dest_dir, wanted_paths):
+                continue
+
+            src_norm = src.replace("\\", "/").strip("/")
+            base = os.path.basename(src_norm)
+            members = [
+                m for m in names
+                if m == src_norm or m.startswith(src_norm + "/")
+            ]
+            if not members:
+                raise FileNotFoundError(f"{src} not found in archive {asset_path}")
+
+            is_dir = src_norm not in names  # src is a directory prefix
+            for member in members:
+                if member.endswith("/"):
+                    continue
+                if is_dir:
+                    rel = member[len(src_norm) + 1:]
+                    dest_root = os.path.join(dest_dir, base)
+                else:
+                    rel = base
+                    dest_root = dest_dir
+                dest_path = _safe_dest(dest_root, rel)
+                dest_norm = os.path.normpath(dest_path).replace("\\", "/")
+                if wanted_paths is not None and dest_norm not in wanted_paths:
+                    continue
+
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                fd, tmp = tempfile.mkstemp(
+                    dir=os.path.dirname(dest_path), prefix=".q3v-", suffix=".tmp"
+                )
+                try:
+                    with os.fdopen(fd, "wb") as out, zf.open(member, "r") as inp:
+                        shutil.copyfileobj(inp, out, length=256 * 1024)
+                        out.flush()
+                        try:
+                            os.fsync(out.fileno())
+                        except OSError:
+                            pass
+                    os.replace(tmp, dest_path)
+                except BaseException:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    raise
+                installed.append(dest_norm)
     return installed
 
 
-def download(conf_file, skip=False, wanted_paths=None):
-    """wanted_paths: если задан (set нормализованных путей назначения) —
-    из .dconf обрабатываются только записи, дающие хотя бы один из этих
-    путей. 'f'-записи вне набора пропускаются вообще без сети,
-    'a'-записи — без скачивания и распаковки архива, если внутри него
-    нет ни одного нужного файла."""
+# ---------------------------------------------------------------------------
+# Parallel .dconf download/install
+# ---------------------------------------------------------------------------
 
-    arr = [None]
+def _install_file_entry(entry, skip, progress_cb, cancel_event):
+    asset = download_cache.ensure_asset(
+        furl(entry.url),
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        fresh=not skip,
+    )
+    dest = entry.dest_path
+    os.makedirs(entry.dest_dir, exist_ok=True)
+    _copy_atomic(asset, dest)
+    return [os.path.normpath(dest).replace("\\", "/")]
 
+
+def _install_archive_entry(entry, skip, wanted_paths, progress_cb, cancel_event):
+    pairs = [
+        (src, dest) for src, dest in entry.pairs
+        if _pair_needed(src, dest, wanted_paths)
+    ]
+    if not pairs:
+        return []
+    asset = download_cache.ensure_asset(
+        furl(entry.url),
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        fresh=not skip,
+    )
+    return extract_archive(asset, pairs, wanted_paths, cancel_event)
+
+
+def download(conf_file, skip=False, wanted_paths=None, progress_cb=None,
+             cancel_event=None, max_workers=DEFAULT_WORKERS, log_cb=None):
+    """Install everything in *conf_file* (``.dconf``), in parallel.
+
+    ``wanted_paths``: if given (set of normalized destination paths),
+    only entries producing at least one of those paths are processed --
+    the rest cost no network and no disk work.  Returns the flat list of
+    installed destination paths, in .dconf order.
+
+    Raises on failure (after attempting all entries); callers decide
+    whether partial installs are acceptable.  ``skip=True`` reuses the
+    download cache aggressively; ``skip=False`` revalidates with HEAD
+    (still only re-downloading what actually changed).
+    """
+    entries = parse_dconf(conf_file)
+
+    # Pre-filter by wanted_paths (no network for skipped entries).
+    plan = []
+    for entry in entries:
+        if isinstance(entry, FileEntry):
+            dest = entry.dest_path.replace("\\", "/")
+            if wanted_paths is not None and dest not in wanted_paths:
+                continue
+            plan.append(entry)
+        else:
+            if not any(_pair_needed(s, d, wanted_paths) for s, d in entry.pairs):
+                if log_cb:
+                    log_cb(f"[skip] {entry.name}: no files needed, skipping archive download")
+                continue
+            plan.append(entry)
+
+    if not plan:
+        return []
+
+    results = [None] * len(plan)
+    errors = []
+    done_count = 0
+    done_lock = threading.Lock()
+
+    def work(idx, entry):
+        nonlocal done_count
+        if cancel_event is not None and cancel_event.is_set():
+            raise download_cache.DownloadCancelled("download cancelled")
+        if isinstance(entry, FileEntry):
+            installed = _install_file_entry(entry, skip, progress_cb, cancel_event)
+        else:
+            installed = _install_archive_entry(
+                entry, skip, wanted_paths, progress_cb, cancel_event
+            )
+        with done_lock:
+            done_count += 1
+            if progress_cb is not None:
+                try:
+                    progress_cb(done_count, len(plan))
+                except Exception:
+                    pass
+        return installed
+
+    if len(plan) == 1 or max_workers <= 1:
+        for i, entry in enumerate(plan):
+            try:
+                results[i] = work(i, entry)
+            except Exception as e:  # noqa: BLE001 - collected, re-raised below
+                errors.append(e)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futures = [ex.submit(work, i, entry) for i, entry in enumerate(plan)]
+            for i, fut in enumerate(futures):
+                try:
+                    results[i] = fut.result()
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+
+    if errors:
+        first = errors[0]
+        if log_cb:
+            log_cb(f"[error] download of {conf_file} failed: {first}")
+        raise first
+
+    installed_all = []
+    for part in results:
+        if part:
+            installed_all.extend(part)
+    return installed_all
+
+
+# ---------------------------------------------------------------------------
+# Compatibility shims (old signatures / return-None-on-failure contract)
+# ---------------------------------------------------------------------------
+
+def downloader(file_url, file_path, file_name, skip=False, max_attempts=3,
+               progress_cb=None, cancel_event=None):
+    """Download *file_url* to ``file_path/file_name`` via the cache.
+
+    Compat shim: returns the destination path, or None on failure
+    (the old implementation's contract).  New code should prefer
+    :func:`download_cache.ensure_asset` / :func:`fetch_to` and handle
+    :class:`download_cache.DownloadError` explicitly.
+    """
+    dest = os.path.join(file_path, file_name)
     try:
-        all_installed = []
-
-        with open(conf_file, 'r') as pack_file:
-            pack_list = pack_file.read().split('\n')
-
-            for (i, _) in enumerate(pack_list):
-                installed = []
-
-                if ';' in _:
-                    arr = _.split(';')
-
-                    if arr[0] == "a":
-
-                        files = []
-                        url, name = arr[2], arr[1]
-
-                        for start, end in zip(arr[3::2], arr[4::2]):
-                            files.append([start, end])
-
-                        installed = unziper(furl(url), name, files, skip=skip, wanted_paths=wanted_paths)
-
-                    elif arr[0] == 'f':
-
-                        dest_path = os.path.normpath(os.path.join(arr[3], arr[1]))
-                        if wanted_paths is not None and dest_path not in wanted_paths:
-                            print('[skip] {}: not needed, skipping download'.format(arr[1]))
-                        else:
-                            installed.append(downloader(furl(arr[2]), arr[3], arr[1], skip=skip))
-
-                    else:
-
-                        raise TypeError (f"Incorrect datatype: {arr[0]} in {arr[1]}")
-
-                all_installed.extend(installed)
-
-        return all_installed
-
-    except Exception as err:
-        print('[warning] Error downloading {}: {}'.format(file_name, err))
-        print(f"[error] not installed {arr[1]}")
-        if arr[0] == 'a':
-            rmtree(f"./temp_files/{arr[1]}dir", )
+        print('[info] Downloading {}'.format(file_name))
+        asset = download_cache.ensure_asset(
+            furl(file_url),
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            max_attempts=max_attempts,
+            fresh=not skip,
+        )
+        os.makedirs(file_path, exist_ok=True)
+        _copy_atomic(asset, dest)
+        print('[info] Downloaded successfully')
+        return dest
+    except Exception as e:  # noqa: BLE001 - compat contract
+        print('[warning] Failed to download {}: {}'.format(file_name, e))
         caption()
+        return None
+
+
+def unziper(file_url, name, file_paths=[], skip=False, wanted_paths=None,
+            cancel_event=None):
+    """Extract *file_paths* [(src, dest_dir)] from the archive at *file_url*.
+
+    Compat shim over :func:`extract_archive` (no shared temp dir, no
+    whole-archive extraction, cache-backed download).
+    """
+    if wanted_paths is not None:
+        file_paths = [
+            fp for fp in file_paths
+            if _pair_needed(fp[0], fp[1], wanted_paths)
+        ]
+        if not file_paths:
+            print('[skip] {}: no files needed, skipping archive download'.format(name))
+            return []
+    asset = download_cache.ensure_asset(furl(file_url), fresh=not skip, cancel_event=cancel_event)
+    return extract_archive(asset, list(file_paths), wanted_paths, cancel_event)
 
 
 if __name__ == "__main__":
-    download_conf = argv[1]
-    if len(argv) >= 3 and argv[2] == "skip":
-        s = True
-    else:
-        s = False
+    import sys
 
-    download(download_conf, skip=s)
+    download_conf = sys.argv[1]
+    s = len(sys.argv) >= 3 and sys.argv[2] == "skip"
+    print(download(download_conf, skip=s))

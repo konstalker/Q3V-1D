@@ -1,4 +1,9 @@
 /engines/temp_files
+/engines/__pycache__
+/engines/tests/__pycache__/
+engines/cache/
+engines/fake_file.bin
+*.part
 baseq3/pak0.pk3
 baseq3/pak1.pk3
 baseq3/pak2.pk3

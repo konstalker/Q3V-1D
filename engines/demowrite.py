@@ -1,4 +1,4 @@
-from base_methods import *
+from base_methods import launch
 import os
 
 load_wait = "300"

@@ -1,5 +1,31 @@
 # Документация Python файлов Q3V-1D
 
+> Актуальная архитектура (потоки, дедупликация, кэш) — см. [ARCHITECTURE.md](ARCHITECTURE.md).
+> Ниже — краткий справочник по модулям.
+
+## engines/download_cache.py
+
+Потокобезопасный дедуплицирующий кэш загрузок (чистый stdlib, без Qt).
+URL → `./cache/<sha256(url)[:16]>_<basename>` + `.meta.json`.
+
+#### `ensure_asset(url, progress_cb=None, cancel_event=None, timeout=10, max_attempts=3, fresh=False) -> str`
+- Один GET на URL при любом числе конкурентных запросов (per-URL lock)
+- HEAD-ревалидация диска (ETag/Last-Modified/size), докачка в `.part`, атомарный replace
+- Бросает `DownloadError` / `DownloadCancelled`
+
+#### `fetch_text(url, timeout=10, ttl=120)`
+Single-flight + TTL-кэш для мелких текстов (версии, modlist).
+
+#### `asset_path(url)`, `invalidate(url)`, `reset()`
+Путь в кэше; сброс одного URL; сброс только памяти (диск сохраняется).
+
+## engines/task_manager.py
+
+Qt-слой: `TaskManager(QObject)` с `QThreadPool`.
+`submit(label, fn)` запускает `fn(progress_cb, cancel_event, log_cb)`;
+сигналы `task_started/task_progress/task_finished(id, ok, error, result)/log_message/all_finished`;
+`cancel(task_id)`, `cancel_all()`, `has_running(prefix)`.
+
 ## engines/base_methods.py
 
 ### Функции
