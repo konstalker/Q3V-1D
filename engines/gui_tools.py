@@ -16,6 +16,7 @@ from PyQt6.QtGui import QFontDatabase
 
 import os
 import shutil
+import time
 
 from base_methods import launch
 from bmods_tools import bmod_conf
@@ -308,6 +309,15 @@ class Terminal(QTextEdit):
             self._old_stderr = sys.stderr
             sys.stderr = self
 
+        # --- progress bar line (always the last line of the document) ---
+        self._progress_percent = None   # None = no bar; -1 = indeterminate
+        self._progress_label = ""
+        self._progress_active = False   # bar line currently rendered
+        self._progress_tick = 0
+        self._progress_timer = QtCore.QTimer(self)
+        self._progress_timer.setInterval(120)
+        self._progress_timer.timeout.connect(self._animate_progress)
+
     def set_font(self, font):
         self.setStyleSheet(f"QTextEdit {{ background: transparent; color: {self.text_color}; border: 0px; font-family: {font}; }}")
 
@@ -348,6 +358,11 @@ class Terminal(QTextEdit):
         super().closeEvent(event)
 
     def _append(self, text):
+        # A log line must not be glued onto the progress bar line (and
+        # the bar must not erase the log line on its next redraw):
+        # take the bar down, append the text, then redraw the bar below.
+        if self._progress_active:
+            self._erase_progress_line()
         text = text.replace('\r\n', '\n')
         cursor = self.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -362,6 +377,90 @@ class Terminal(QTextEdit):
             cursor.removeSelectedText()
         if text:
             cursor.insertText(text)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+        if self._progress_percent is not None:
+            self._render_progress()
+
+    # -- progress bar ----------------------------------------------------
+
+    PROGRESS_WIDTH = 20
+
+    @staticmethod
+    def bar_text(percent, label="", tick=0):
+        """Render ``[####------] 42% label`` (percent<0 = indeterminate)."""
+        width = Terminal.PROGRESS_WIDTH
+        if percent is None or percent < 0:
+            blocks = [' '] * width
+            pos = tick % width
+            for i in (pos, (pos + 1) % width, (pos + 2) % width):
+                blocks[i] = '#'
+            pct_text = "--%"
+        else:
+            pct = max(0, min(100, int(percent)))
+            filled = int(width * pct / 100)
+            blocks = ['#'] * filled + [' '] * (width - filled)
+            pct_text = f"{pct}%"
+        suffix = f" {label}" if label else ""
+        return f"[{''.join(blocks)}] {pct_text}{suffix}"
+
+    def set_progress(self, percent, label=""):
+        """Show/update the progress bar (GUI thread only).
+
+        *percent*: 0..100, or -1 for indeterminate.  The bar is a single
+        line at the end of the document, redrawn in place; log output
+        via write() automatically moves it below the new log line.
+        """
+        self._progress_percent = -1 if percent is None else int(percent)
+        self._progress_label = label or ""
+        self._render_progress()
+        if self._progress_percent < 0:
+            self._progress_timer.start()
+        else:
+            self._progress_timer.stop()
+
+    def clear_progress(self, final_text=None):
+        """Remove the bar; optionally leave *final_text* as a normal line."""
+        self._progress_percent = None
+        self._progress_timer.stop()
+        if self._progress_active:
+            self._erase_progress_line()
+        if final_text:
+            cursor = self.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(final_text + "\n")
+            self.setTextCursor(cursor)
+            self.ensureCursorVisible()
+
+    def _animate_progress(self):
+        if self._progress_active and self._progress_percent is not None and self._progress_percent < 0:
+            self._progress_tick += 1
+            self._render_progress()
+
+    def _render_progress(self):
+        text = self.bar_text(self._progress_percent, self._progress_label, self._progress_tick)
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if self._progress_active:
+            cursor.movePosition(
+                QTextCursor.MoveOperation.StartOfLine,
+                QTextCursor.MoveMode.KeepAnchor
+            )
+            cursor.removeSelectedText()
+        cursor.insertText(text)
+        self._progress_active = True
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+
+    def _erase_progress_line(self):
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.movePosition(
+            QTextCursor.MoveOperation.StartOfLine,
+            QTextCursor.MoveMode.KeepAnchor
+        )
+        cursor.removeSelectedText()
+        self._progress_active = False
         self.setTextCursor(cursor)
         self.ensureCursorVisible()
 
@@ -727,11 +826,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # checks, installs, removals and autoupdate run as pool tasks
         # and report back through queued Qt signals.
         self._need_update = False
-        self._task_kinds = {}  # task_id -> kind
+        self._task_info = {}  # task_id -> (kind, label)
+        self._progress_state = {}  # task_id -> last percent shown
+        self._progress_last_render = 0.0
         self.task_manager = TaskManager(max_threads=4, parent=self)
         self.task_manager.log_message.connect(
             lambda msg: self.terminal.write(msg if msg.endswith("\n") else msg + "\n")
         )
+        self.task_manager.task_progress.connect(self._on_task_progress)
         self.task_manager.task_finished.connect(self._on_task_finished)
         # Single clicked-connection for the main button, dispatched by
         # state (the old upd_status() connected a new handler on every
@@ -742,8 +844,36 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def _submit(self, kind, label, fn):
         task_id = self.task_manager.submit(label, fn)
-        self._task_kinds[task_id] = kind
+        self._task_info[task_id] = (kind, label)
         return task_id
+
+    def _on_task_progress(self, task_id, percent, message):
+        """Render the terminal progress bar for the running task."""
+        if not self.terminal.isVisible():
+            return
+        _kind, label = self._task_info.get(task_id, ("", ""))
+        caption = label
+        if message:
+            caption = f"{caption} {message}".strip()
+        # Throttle redraws (byte progress can arrive many times/sec).
+        now = time.monotonic()
+        if percent >= 0 and now - self._progress_last_render < 0.08:
+            self._progress_state[task_id] = percent
+            return
+        self._progress_last_render = now
+        self._progress_state[task_id] = percent
+        self.terminal.set_progress(percent, caption)
+
+    def _finish_progress_bar(self, task_id, label, ok, error):
+        last = self._progress_state.pop(task_id, -1)
+        if not self.terminal.isVisible():
+            self.terminal.clear_progress()
+            return
+        if ok:
+            final = Terminal.bar_text(100, label) + " done"
+        else:
+            final = Terminal.bar_text(last, label) + f" failed: {error or 'error'}"
+        self.terminal.clear_progress(final_text=final)
 
     def _on_main_button_clicked(self):
         if self._need_update:
@@ -795,7 +925,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._submit(kind, label, fn)
 
     def _on_task_finished(self, task_id, ok, error, result):
-        kind = self._task_kinds.pop(task_id, "")
+        kind, _label = self._task_info.pop(task_id, ("", ""))
+        self._finish_progress_bar(task_id, _label, ok, error)
         if kind == "check":
             if ok and result:
                 need_update, modlist = result

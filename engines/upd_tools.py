@@ -413,6 +413,23 @@ def update(repo_name, repare=False, modlist=None, progress_cb=None,
     return True
 
 
+def _scaled_progress(progress_cb, offset, span):
+    """Wrap *progress_cb* so (current,total) maps into [offset, offset+span]
+    of the overall fraction (emitted as (fraction, 1.0))."""
+    if progress_cb is None:
+        return None
+
+    def cb(current, total=None):
+        frac = (current / total) if total else 0.0
+        frac = max(0.0, min(1.0, frac))
+        try:
+            progress_cb(offset + span * frac, 1.0)
+        except Exception:
+            pass
+
+    return cb
+
+
 def _prefetch_assets(repo_names, modlist, skip, progress_cb=None,
                      cancel_event=None, log_cb=None):
     """Download every asset needed by *repo_names* in parallel.
@@ -425,12 +442,22 @@ def _prefetch_assets(repo_names, modlist, skip, progress_cb=None,
     if not repo_names:
         return
 
-    def fetch_dconf(name):
+    # Phase 1 progress occupies 0-10% of the overall bar, phase 2 10-90%.
+    agg_dconf = dt.ProgressAggregator(
+        len(repo_names), _scaled_progress(progress_cb, 0.0, 0.1)
+    ) if progress_cb else None
+
+    def fetch_dconf(item):
+        idx, name = item
         _check_cancel(cancel_event)
-        return _fetch_dconf(name, modlist, skip, progress_cb, cancel_event)
+        cb = agg_dconf.callback_for(idx) if agg_dconf else None
+        result = _fetch_dconf(name, modlist, skip, cb, cancel_event)
+        if agg_dconf:
+            agg_dconf.entry_done(idx)
+        return result
 
     with ThreadPoolExecutor(max_workers=PREFETCH_WORKERS) as ex:
-        dconfs = list(ex.map(fetch_dconf, repo_names))
+        dconfs = list(ex.map(fetch_dconf, enumerate(repo_names)))
 
     urls = []
     seen = set()
@@ -445,20 +472,31 @@ def _prefetch_assets(repo_names, modlist, skip, progress_cb=None,
         return
     _log(log_cb, f'[info] Prefetching {len(urls)} unique asset(s) for {len(repo_names)} mod(s)')
 
-    def fetch(url):
+    agg_assets = dt.ProgressAggregator(
+        len(urls), _scaled_progress(progress_cb, 0.1, 0.8)
+    ) if progress_cb else None
+
+    def fetch(item):
+        idx, url = item
         _check_cancel(cancel_event)
-        return download_cache.ensure_asset(
-            url, progress_cb=progress_cb, cancel_event=cancel_event, fresh=not skip
+        cb = agg_assets.callback_for(idx) if agg_assets else None
+        result = download_cache.ensure_asset(
+            url, progress_cb=cb, cancel_event=cancel_event, fresh=not skip
         )
+        if agg_assets:
+            agg_assets.entry_done(idx)
+        return result
 
     with ThreadPoolExecutor(max_workers=PREFETCH_WORKERS) as ex:
-        list(ex.map(fetch, urls))
+        list(ex.map(fetch, enumerate(urls)))
 
 
 def autoupdate(skip=False, progress_cb=None, cancel_event=None, log_cb=None):
     """Update all outdated mods: parallel prefetch, then apply in priority order."""
     modlist = _require_modlist()
-    updates = get_updates(modlist, progress_cb=progress_cb,
+    # No progress here: the bar belongs to prefetch+apply below (a 100%
+    # flash from the check phase would just be reset right after).
+    updates = get_updates(modlist, progress_cb=None,
                           cancel_event=cancel_event, log_cb=log_cb)
     # (branch, index) -- order between branches is irrelevant (disjoint
     # files by config); order within a branch is what matters.
@@ -471,7 +509,8 @@ def autoupdate(skip=False, progress_cb=None, cancel_event=None, log_cb=None):
 
     _prefetch_assets(updates, modlist, skip, progress_cb, cancel_event, log_cb)
 
-    for repo_name in updates:
+    # Apply phase occupies the last 10% of the bar, scaled across mods.
+    for i, repo_name in enumerate(updates):
         _check_cancel(cancel_event)
         tag = modlist[repo_name]["tag"]
         current = bmod_conf.get_by_tag(tag)
@@ -483,8 +522,11 @@ def autoupdate(skip=False, progress_cb=None, cancel_event=None, log_cb=None):
         # Assets are cached now; skip=True makes this phase network-free
         # in the common case.  Priority order (low -> high) means higher
         # mods naturally overwrite overlapping files of lower ones.
-        _install_mod(repo_name, modlist, skip=True, progress_cb=progress_cb,
+        mod_cb = _scaled_progress(progress_cb, 0.9 + 0.1 * i / len(updates), 0.1 / len(updates))
+        _install_mod(repo_name, modlist, skip=True, progress_cb=mod_cb,
                      cancel_event=cancel_event, log_cb=log_cb)
+        if progress_cb:
+            progress_cb(0.9 + 0.1 * (i + 1) / len(updates), 1.0)
         if repo_name == "scripts":
             _restart_after_scripts_update()
             return updates

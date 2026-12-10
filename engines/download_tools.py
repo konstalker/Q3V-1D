@@ -51,6 +51,7 @@ __all__ = [
     "unziper",
     "extract_archive",
     "fetch_to",
+    "ProgressAggregator",
 ]
 
 DEFAULT_WORKERS = 4
@@ -238,6 +239,49 @@ def extract_archive(asset_path, pairs, wanted_paths=None, cancel_event=None):
 # Parallel .dconf download/install
 # ---------------------------------------------------------------------------
 
+class ProgressAggregator:
+    """Combine per-entry byte progress into one overall progress.
+
+    ``callback_for(i)`` returns a ``(downloaded, total)`` callback for
+    entry *i* (the signature ``download_cache`` uses); ``entry_done(i)``
+    marks it complete.  The outer callback receives
+    ``(completed + sum(in-flight fractions), total_entries)`` -- a
+    single monotonic scale, so a progress bar fed from it never jumps
+    backwards when parallel downloads interleave.
+    """
+
+    def __init__(self, total_entries, progress_cb):
+        self._cb = progress_cb
+        self._total = max(1, int(total_entries))
+        self._lock = threading.Lock()
+        self._fractions = {}   # idx -> 0..1 in-flight fraction
+        self._completed = set()
+
+    def callback_for(self, idx):
+        def cb(downloaded, total):
+            if not total:
+                return
+            with self._lock:
+                self._fractions[idx] = min(1.0, max(0.0, downloaded / total))
+                self._emit_locked()
+        return cb
+
+    def entry_done(self, idx):
+        with self._lock:
+            self._fractions.pop(idx, None)
+            self._completed.add(idx)
+            self._emit_locked()
+
+    def _emit_locked(self):
+        if self._cb is None:
+            return
+        current = len(self._completed) + sum(self._fractions.values())
+        try:
+            self._cb(current, self._total)
+        except Exception:
+            pass
+
+
 def _install_file_entry(entry, skip, progress_cb, cancel_event):
     asset = download_cache.ensure_asset(
         furl(entry.url),
@@ -303,26 +347,20 @@ def download(conf_file, skip=False, wanted_paths=None, progress_cb=None,
 
     results = [None] * len(plan)
     errors = []
-    done_count = 0
-    done_lock = threading.Lock()
+    aggregator = ProgressAggregator(len(plan), progress_cb) if progress_cb else None
 
     def work(idx, entry):
-        nonlocal done_count
         if cancel_event is not None and cancel_event.is_set():
             raise download_cache.DownloadCancelled("download cancelled")
+        entry_cb = aggregator.callback_for(idx) if aggregator else None
         if isinstance(entry, FileEntry):
-            installed = _install_file_entry(entry, skip, progress_cb, cancel_event)
+            installed = _install_file_entry(entry, skip, entry_cb, cancel_event)
         else:
             installed = _install_archive_entry(
-                entry, skip, wanted_paths, progress_cb, cancel_event
+                entry, skip, wanted_paths, entry_cb, cancel_event
             )
-        with done_lock:
-            done_count += 1
-            if progress_cb is not None:
-                try:
-                    progress_cb(done_count, len(plan))
-                except Exception:
-                    pass
+        if aggregator:
+            aggregator.entry_done(idx)
         return installed
 
     if len(plan) == 1 or max_workers <= 1:

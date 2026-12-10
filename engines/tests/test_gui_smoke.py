@@ -48,6 +48,39 @@ class TestGuiSmoke(unittest.TestCase):
         w.pushButton.click()
         self.app.processEvents()
 
+    def test_terminal_progress_bar(self):
+        term = self.window.terminal
+        term.clear_progress()
+        term.set_progress(50, "job")
+        self.app.processEvents()
+        text = term.toPlainText()
+        self.assertIn("[##########          ] 50% job", text)
+
+        # Redraw replaces the same line (no stacking of bar lines).
+        term.set_progress(75, "job")
+        self.app.processEvents()
+        text = term.toPlainText()
+        self.assertNotIn("50%", text)
+        self.assertIn("75% job", text)
+
+        # A log line goes above the bar; the bar is redrawn below it.
+        term.write("hello log\n")
+        self.app.processEvents()
+        text = term.toPlainText()
+        self.assertIn("hello log", text)
+        self.assertIn("75% job", text)
+        self.assertLess(text.index("hello log"), text.rindex("75% job"))
+
+        # Indeterminate renders --% and finish leaves a 100% done line.
+        term.set_progress(-1, "job")
+        self.app.processEvents()
+        self.assertIn("--% job", term.toPlainText())
+        term.clear_progress(final_text=term.bar_text(100, "job") + " done")
+        self.app.processEvents()
+        text = term.toPlainText()
+        self.assertIn("100% job done", text)
+        self.assertNotIn("--%", text)
+
     def test_task_manager_result_delivery(self):
         from PyQt6.QtCore import QEventLoop, QTimer
 

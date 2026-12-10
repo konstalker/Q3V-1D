@@ -172,6 +172,19 @@ class TestDownloadToolsOffline(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.work, "evil.txt")))
         self.assertFalse(os.path.exists(os.path.join(d1, "evil.txt")))
 
+    def test_progress_aggregator_monotonic(self):
+        seen = []
+        agg = dt.ProgressAggregator(3, lambda cur, tot: seen.append(cur))
+        cb0, cb1 = agg.callback_for(0), agg.callback_for(1)
+        cb0(50, 100)    # 0.5
+        cb1(10, 100)    # +0.1 -> 0.6 (must not go backwards)
+        agg.entry_done(0)   # 1 completed + 0.1 -> 1.1
+        cb1(100, 100)   # -> 2.0
+        agg.entry_done(1)   # -> 2.0
+        agg.entry_done(2)   # -> 3.0
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(seen[-1], 3)
+
     def test_parse_dconf(self):
         entries = dt.parse_dconf_text(
             "f;a.txt;http://x/a.txt;/tmp/\n"
