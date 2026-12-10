@@ -4,6 +4,7 @@ parallel entries, zip-slip protection.  Network is faked in memory.
 
 import io
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -113,6 +114,7 @@ class TestDownloadToolsOffline(unittest.TestCase):
     def setUp(self):
         download_cache.reset()
         _counters.clear()
+        shutil.rmtree(os.environ["Q3V_CACHE_DIR"], ignore_errors=True)
         self.work = tempfile.mkdtemp(dir=self._tmp, prefix="case-")
 
     def _write_dconf(self, name, text):
@@ -184,6 +186,14 @@ class TestDownloadToolsOffline(unittest.TestCase):
         agg.entry_done(2)   # -> 3.0
         self.assertEqual(seen, sorted(seen))
         self.assertEqual(seen[-1], 3)
+
+    def test_count_archive_files(self):
+        asset = download_cache.ensure_asset("http://x/shared.zip")
+        self.assertEqual(dt.count_archive_files(asset, [("pak.pk3", "/tmp/")]), 1)
+        self.assertEqual(dt.count_archive_files(asset, [("models", "/tmp/")]), 2)
+        self.assertEqual(
+            dt.count_archive_files(asset, [("pak.pk3", "/tmp/"), ("models", "/tmp/")]), 3
+        )
 
     def test_parse_dconf(self):
         entries = dt.parse_dconf_text(

@@ -103,8 +103,6 @@ class TestInstallRemoveOffline(unittest.TestCase):
             f.write("main\nmain\nhttps://example/\nlinux\n")
         with open(os.path.join(mod_tree, "main.bmod"), "w") as f:
             f.write("")
-        with open(os.path.join(mod_tree, "tag_order.txt"), "w") as f:
-            f.write("[osp]\nbase\nkon\n")
 
         _bodies["https://example/base.zip"] = _make_zip({
             "shared.pk3": b"BASE", "baseonly.pk3": b"BASEONLY",
@@ -175,6 +173,23 @@ class TestInstallRemoveOffline(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self._osp, "shared.pk3")))
         self.assertFalse(os.path.exists(os.path.join(self._osp, "baseonly.pk3")))
         self.assertEqual(self.store.mod_list(), [])
+
+    def test_autoupdate_applies_big_first_small_last(self):
+        # Install both at v1, then bump the modlist to v2: autoupdate must
+        # apply the bigger mod (baseMod, 2 files) BEFORE the smaller one
+        # (konMod, 1 file = higher priority), so konMod's shared.pk3 wins.
+        upd_tools.update("baseMod", modlist=self.modlist)
+        upd_tools.update("konMod", modlist=self.modlist)
+        v2 = {k: dict(v, version="v2") for k, v in self.modlist.items()}
+        logs = []
+        upd_tools.autoupdate(modlist=v2, log_cb=logs.append)
+        self.assertEqual(self._read("shared.pk3"), b"KON")
+        self.assertEqual(self.store["baseMod"], "v2")
+        self.assertEqual(self.store["konMod"], "v2")
+        joined = "\n".join(logs)
+        self.assertLess(
+            joined.index("Updating baseMod"), joined.index("Updating konMod")
+        )
 
     def test_install_lower_after_higher_reapplies_higher(self):
         upd_tools.update("konMod", modlist=self.modlist)

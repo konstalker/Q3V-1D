@@ -6,8 +6,11 @@ File formats are unchanged from the original launcher:
   (``@`` = ``../version``, ``$`` = ``../sversion`` placeholders on load).
 * ``mod_tree/{mod_branch}.tree`` -- one tab-indented tree for ALL mods'
   manifests (see the format comment below).
-* ``mod_tree/tag_order.txt`` -- ``[branch]`` sections, tags in ascending
-  priority order within each branch.
+
+Mod priority is derived from manifest size (no ``tag_order.txt`` anymore):
+the MORE files a mod installs, the LOWER its priority; a small focused
+mod (few files) wins file conflicts against a big compilation.  See
+``priority_of()``.
 
 What changed vs. the original implementation (reliability/threading):
 
@@ -15,8 +18,7 @@ What changed vs. the original implementation (reliability/threading):
   read/write state concurrently without corrupting it.
 * All writes are atomic (temp file in the same dir + ``os.replace``):
   a crash/power loss mid-save can no longer truncate ``.bmod``/``.tree``.
-* ``priority_of_tag`` / ``__getitem__`` are O(1) (cached indexes instead
-  of linear scans + a warning print on every single call).
+* ``__getitem__`` is O(1) (cached name index instead of linear scans).
 * ``build_ownership()`` is cached and invalidated on any mutation
   (``owner_of()`` used to rebuild the whole map per call).
 * ``delete_manifest()`` actually removes the mod: the old code compared
@@ -31,14 +33,14 @@ import threading
 from pathlib import Path
 
 MANIFEST_FILE = f'./mod_tree/{c_info.mod_branch}.tree'
-TAG_ORDER_FILE = './mod_tree/tag_order.txt'
 
 
 # ---------------------------------------------------------------------------
 # Manifest tree format: plain text, tab = nesting level, one file for all
 # mods (top level = mod name).  Stored per-mod file LISTS (not "current
-# owner per path"): ownership is computed from lists + tag priorities, so
-# removing a high-priority mod can hand its files back to the mod below.
+# owner per path"): ownership is computed from lists + size-based
+# priorities, so removing a high-priority mod can hand its files back
+# to the next provider below.
 # ---------------------------------------------------------------------------
 
 def _normalize_path(path):
@@ -157,12 +159,9 @@ class bmod:
 
         self._bmod_path = self._mod_tree_dir / f"{self._mod_branch}.bmod"
         self._manifest_path = self._mod_tree_dir / f"{self._mod_branch}.tree"
-        self._tag_order_path = self._mod_tree_dir / "tag_order.txt"
 
         self.mod_info = {}
         self._by_name = {}            # name -> (tag, version)
-        self._tag_priority = {}       # tag -> (branch, index)
-        self._unknown_tags_warned = set()
         self._ownership_cache = None
 
         v, sv = self._read_version_files()
@@ -182,7 +181,6 @@ class bmod:
                     version = sv
                 self.mod_info[tag] = [name, version]
         self._rebuild_name_index()
-        self._load_tag_order()
         self._manifests = self._load_all_manifests()
 
     # -- internal helpers (lock held or init-time) -------------------------
@@ -282,73 +280,53 @@ class bmod:
             return x in self._by_name
 
     # -----------------------------------------------------------------
-    # Tag priority system by branch
+    # Priority by manifest size (tag_order.txt removed)
     #
-    # mod_tree/tag_order.txt is divided into sections [branch]. Within a
-    # section tags are listed from "base" to "addons"; the index inside
-    # its own branch is the priority.  Priority is a tuple
-    # (branch, index); comparison only makes sense within one branch.
-    # A tag registered in no branch gets its own unique branch
-    # (unregistered:<tag>) so it is guaranteed never to silently win or
-    # lose against unrelated mods -- a real file overlap then warns.
+    # There is no hand-maintained ordering anymore.  A mod's priority is
+    # derived from how many files it installs:
+    #
+    #     more files  ->  LOWER priority (big compilations are the base)
+    #     fewer files ->  HIGHER priority (small focused mods overlay it)
+    #
+    # This matches how the mods are actually used: a compilation ships
+    # thousands of files, a weapon-skin mod ships a handful and is meant
+    # to override the compilation's copy of those files.  Priority is a
+    # single global order over ALL mods (no branches): if two mods share
+    # a file, the one with fewer files wins -- regardless of tags.
+    #
+    # Key: ``(-file_count, repo_name)`` -- larger tuple = higher
+    # priority.  The name is only a deterministic tie-breaker for equal
+    # file counts.  For mods that are not installed yet (no manifest),
+    # callers that know the expected size (autoupdate predicts it from
+    # the prefetched archives) pass ``file_count=`` explicitly.
     # -----------------------------------------------------------------
 
-    def _load_tag_order(self):
-        self._tag_order = {}  # branch_name -> [tags по возрастанию приоритета]
-        self._tag_priority = {}
-        self._unknown_tags_warned = set()
-
-        if not os.path.exists(self._tag_order_path):
-            return
-
-        branch = None
-        with open(self._tag_order_path, 'r') as f:
-            for raw_line in f.read().split('\n'):
-                line = raw_line.split('#', 1)[0].strip()  # '#' - комментарии
-                if not line:
-                    continue
-                if line.startswith('[') and line.endswith(']'):
-                    branch = line[1:-1].strip()
-                    self._tag_order.setdefault(branch, [])
-                elif branch is not None:
-                    self._tag_order[branch].append(line)
-                else:
-                    print('[warning] tag "{}" is outside any section in {}'.format(line, self._tag_order_path))
-
-        for branch_name, tags in self._tag_order.items():
-            for index, tag in enumerate(tags):
-                self._tag_priority[tag] = (branch_name, index)
-        self._invalidate_ownership()
-
-    def reload_tag_order(self):
+    def file_count(self, repo_name):
+        """Number of files in the mod's manifest (0 if none/not installed)."""
         with self._lock:
-            self._load_tag_order()
+            return len(self._manifests.get(repo_name, []))
 
-    def priority_of_tag(self, tag):
-        """Return (branch, index_within_branch). O(1), warns once per tag."""
-        with self._lock:
-            priority = self._tag_priority.get(tag)
-            if priority is not None:
-                return priority
-            priority = (f'unregistered:{tag}', 0)
-            self._tag_priority[tag] = priority
-            if tag not in self._unknown_tags_warned:
-                self._unknown_tags_warned.add(tag)
-                print('[warning] tag "{}" not registered in any section of {}'.format(tag, self._tag_order_path))
-            return priority
+    def priority_of(self, repo_name, file_count=None, modlist=None):
+        """Priority key for *repo_name*: larger = higher priority (wins
+        file conflicts).  ``(-file_count, repo_name)`` where file_count
+        defaults to the installed manifest size.  *modlist* is accepted
+        for backwards compatibility and ignored (tags no longer matter).
+        """
+        if file_count is None:
+            file_count = self.file_count(repo_name)
+        return (-int(file_count), repo_name)
 
-    def priority_of(self, repo_name, modlist=None):
-        """Приоритет мода. Для уже установленного мода тег известен из
-        собственного состояния bmod; для ещё не установленного нужно
-        передать modlist (index.json), чтобы узнать его тег."""
-        with self._lock:
-            entry = self._by_name.get(repo_name)
-            if entry:
-                return self.priority_of_tag(entry[0])
-        if modlist and repo_name in modlist:
-            return self.priority_of_tag(modlist[repo_name]['tag'])
-        raise KeyError(
-            f'{repo_name} не установлен и modlist не передан — не могу узнать тег/приоритет'
+    def priority_order(self, repo_names, file_counts=None):
+        """*repo_names* sorted by ascending priority (lowest first).
+
+        Apply in this order and higher-priority (smaller) mods land
+        last, overwriting shared files.  *file_counts* optionally maps
+        repo_name -> predicted file count for not-yet-installed mods.
+        """
+        file_counts = file_counts or {}
+        return sorted(
+            repo_names,
+            key=lambda r: self.priority_of(r, file_counts.get(r)),
         )
 
     # -----------------------------------------------------------------
@@ -420,34 +398,21 @@ class bmod:
 
     def build_ownership(self):
         """path -> (repo_name, priority) для всех активных модов.
-        При пересечении путей внутри одной ветки побеждает более высокий
-        индекс. Пересечение между РАЗНЫМИ ветками не должно происходить
-        по конфигурации — вместо угадывания победителя печатается
-        предупреждение, текущий владелец не меняется."""
+        При пересечении путей побеждает мод с меньшим числом файлов
+        (больший ключ приоритета ``(-file_count, name)``)."""
         with self._lock:
             if self._ownership_cache is not None:
                 return dict(self._ownership_cache)
 
             owners = {}
-            for tag, (repo_name, _version) in self.mod_info.items():
-                priority = self.priority_of_tag(tag)
-                for path in self._manifests.get(repo_name, []):
+            for _tag, (repo_name, _version) in self.mod_info.items():
+                files = self._manifests.get(repo_name, [])
+                if not files:
+                    continue
+                priority = (-len(files), repo_name)
+                for path in files:
                     current = owners.get(path)
-                    if current is None:
-                        owners[path] = (repo_name, priority)
-                        continue
-
-                    current_repo, current_priority = current
-                    if current_repo == repo_name:
-                        continue
-
-                    if current_priority[0] != priority[0]:
-                        print(f'[warning] {path}: делят {current_repo} (ветка {current_priority[0]}) '
-                              f'и {repo_name} (ветка {priority[0]}) — ветки не связаны в tag_order.txt, '
-                              f'оставляю текущего владельца')
-                        continue
-
-                    if priority[1] > current_priority[1]:  # БОЛЬШИЙ индекс побеждает
+                    if current is None or priority > current[1]:
                         owners[path] = (repo_name, priority)
             self._ownership_cache = owners
             return dict(owners)
@@ -456,33 +421,14 @@ class bmod:
         return self.build_ownership().get(_normalize_path(path))
 
     def check_priority_sanity(self):
-        """Heuristic only (not the source of truth): within one branch a
-        higher-priority mod is usually more focused and touches FEWER
-        files.  If it touches >5x more than the one below, the order in
-        tag_order.txt is probably swapped.  Only prints a warning."""
-        with self._lock:
-            tag_order = {b: list(tags) for b, tags in self._tag_order.items()}
-            mod_info = {t: list(v) for t, v in self.mod_info.items()}
-            manifests = {k: list(v) for k, v in self._manifests.items()}
+        """Deprecated no-op, kept for backwards compatibility.
 
-        for branch, tags in tag_order.items():
-            sized = []
-            for t in tags:
-                entry = mod_info.get(t)
-                if not entry:
-                    continue
-                repo_name = entry[0]
-                files = manifests.get(repo_name)
-                if not files:
-                    continue  # mod appeared before manifests existed
-                sized.append((t, repo_name, len(files)))
-
-            for (tag_lo, repo_lo, n_lo), (tag_hi, repo_hi, n_hi) in zip(sized, sized[1:]):
-                if n_lo and n_hi and n_hi > n_lo * 5:
-                    print('[warning] Branch "{}": {} (tag {}, priority higher) '
-                          'touches {}x more files than {} (tag {}, '
-                          'priority lower) - typically it should be reversed, check order in tag_order.txt'.format(
-                        branch, repo_hi, tag_hi, n_hi // n_lo, repo_lo, tag_lo))
+        Priority used to come from tag_order.txt and this warned when
+        the hand-written order looked inverted vs. manifest sizes.
+        Priority is now *derived* from manifest size, so there is no
+        separate order left to sanity-check.
+        """
+        return None
 
 
 bmod_conf = bmod()

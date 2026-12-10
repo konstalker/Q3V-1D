@@ -19,7 +19,7 @@ What changed vs. the original implementation:
 * **Prefetch-then-apply autoupdate.**  All assets for all pending updates
   are downloaded in parallel first (deduplicated by the cache -- a file
   referenced by three mods is fetched once), then mods are applied
-  locally in tag-priority order.
+  locally in size-priority order (biggest mods first, smallest last).
 * **Working priority reconciliation.**  ``_reapply_higher_priority()``
   used to only *print* what it would restore.  It now reinstalls the
   overlapping files of higher-priority mods from cache.
@@ -332,34 +332,31 @@ def _install_mod(repo_name, modlist, skip=False, progress_cb=None,
     return installed_files
 
 
-def _reapply_higher_priority(repo_name, tag, modlist, progress_cb=None,
+def _reapply_higher_priority(repo_name, modlist, progress_cb=None,
                              cancel_event=None, log_cb=None):
     """After installing *repo_name*, restore overlapping files owned by
-    higher-priority mods of the same branch (from cache -- normally no
-    network).  Their manifests/versions are left untouched."""
-    my_priority = bmod_conf.priority_of_tag(tag)
+    higher-priority mods (from cache -- normally no network).  Priority
+    is by manifest size: fewer files = higher priority.  Their
+    manifests/versions are left untouched."""
+    my_priority = bmod_conf.priority_of(repo_name)
+    my_count = bmod_conf.file_count(repo_name)
     my_files = set(bmod_conf.load_manifest(repo_name))
     if not my_files:
         return
 
-    for other_tag, other_repo, _ver in bmod_conf.snapshot():
+    for _other_tag, other_repo, _ver in bmod_conf.snapshot():
         if other_repo == repo_name or other_repo not in modlist:
             continue
-        other_priority = bmod_conf.priority_of_tag(other_tag)
         overlap = my_files & set(bmod_conf.load_manifest(other_repo))
         if not overlap:
             continue
-        if other_priority[0] != my_priority[0]:
-            _log(log_cb, '[warning] {} (branch {}) unexpectedly shares {} files with {} '
-                         '- branches are not linked in tag_order.txt, skipping auto-restore, check config'.format(
-                other_repo, other_priority[0], len(overlap), repo_name))
-            continue
-        if other_priority[1] <= my_priority[1]:
+        other_priority = bmod_conf.priority_of(other_repo)
+        if other_priority <= my_priority:
             continue
 
-        _log(log_cb, '[reconcile] {} (priority {} in branch {}) overlaps with {} '
-                     'by {} files - restoring only overlapping ones'.format(
-            other_repo, other_priority[1], other_priority[0], repo_name, len(overlap)))
+        _log(log_cb, '[reconcile] {} ({} files, higher priority) overlaps with {} '
+                     '({} files) by {} files - restoring only overlapping ones'.format(
+            other_repo, bmod_conf.file_count(other_repo), repo_name, my_count, len(overlap)))
         dconf = _fetch_dconf(other_repo, modlist, skip=True,
                              progress_cb=progress_cb, cancel_event=cancel_event)
         dt.download(dconf, skip=True, wanted_paths=overlap,
@@ -405,7 +402,7 @@ def update(repo_name, repare=False, modlist=None, progress_cb=None,
 
     _install_mod(repo_name, modlist, skip=repare, progress_cb=progress_cb,
                  cancel_event=cancel_event, log_cb=log_cb)
-    _reapply_higher_priority(repo_name, tag, modlist, progress_cb,
+    _reapply_higher_priority(repo_name, modlist, progress_cb,
                              cancel_event, log_cb)
 
     if repo_name == "scripts":
@@ -491,23 +488,27 @@ def _prefetch_assets(repo_names, modlist, skip, progress_cb=None,
         list(ex.map(fetch, enumerate(urls)))
 
 
-def autoupdate(skip=False, progress_cb=None, cancel_event=None, log_cb=None):
+def autoupdate(skip=False, progress_cb=None, cancel_event=None, log_cb=None, modlist=None):
     """Update all outdated mods: parallel prefetch, then apply in priority order."""
-    modlist = _require_modlist()
+    modlist = _require_modlist(modlist)
     # No progress here: the bar belongs to prefetch+apply below (a 100%
     # flash from the check phase would just be reset right after).
     updates = get_updates(modlist, progress_cb=None,
                           cancel_event=cancel_event, log_cb=log_cb)
-    # (branch, index) -- order between branches is irrelevant (disjoint
-    # files by config); order within a branch is what matters.
-    updates.sort(key=lambda r: bmod_conf.priority_of_tag(modlist[r]['tag'])
-                 if r in modlist else ('~unknown', 999999))
 
     if not updates:
         _log(log_cb, '[info] No updates needed')
         return []
 
     _prefetch_assets(updates, modlist, skip, progress_cb, cancel_event, log_cb)
+
+    # Priority is by manifest size (more files = lower priority), and a
+    # not-yet-updated mod's new size is only known once its assets are
+    # here -- so sort AFTER prefetch, by predicted file counts.
+    # Ascending priority = biggest mods first, smallest (highest
+    # priority) last, overwriting shared files.
+    counts = _predicted_file_counts(updates, modlist)
+    updates = bmod_conf.priority_order(updates, counts)
 
     # Apply phase occupies the last 10% of the bar, scaled across mods.
     for i, repo_name in enumerate(updates):
@@ -531,8 +532,33 @@ def autoupdate(skip=False, progress_cb=None, cancel_event=None, log_cb=None):
             _restart_after_scripts_update()
             return updates
 
-    bmod_conf.check_priority_sanity()
     return updates
+
+
+def _predicted_file_counts(repo_names, modlist):
+    """Expected installed-file count per mod, from its prefetched .dconf
+    + cached archives.  Falls back to the current manifest size (or the
+    number of .dconf pairs) when an archive is not in cache."""
+    counts = {}
+    for repo_name in repo_names:
+        dconf = f'./download_confs/{repo_name}.dconf'
+        try:
+            entries = dt.parse_dconf(dconf)
+        except Exception:
+            counts[repo_name] = bmod_conf.file_count(repo_name)
+            continue
+        total = 0
+        for entry in entries:
+            if isinstance(entry, dt.FileEntry):
+                total += 1
+            else:
+                asset = download_cache.asset_path(furl(entry.url))
+                try:
+                    total += dt.count_archive_files(asset, entry.pairs)
+                except Exception:
+                    total += len(entry.pairs)
+        counts[repo_name] = total
+    return counts
 
 
 def first_launch(progress_cb=None, cancel_event=None, log_cb=None):
@@ -616,7 +642,8 @@ def _rm(repo_name, modlist=None, progress_cb=None, cancel_event=None, log_cb=Non
     * owned by this mod, another installed mod below provides it too ->
       restore that mod's copy (from cache);
     * owned only by this mod -> delete.
-    Cross-branch overlaps warn and keep the file (safe default).
+    Priority is global by manifest size (fewer files = higher), so the
+    "next provider" is simply the highest-priority mod below this one.
     """
     modlist = _require_modlist(modlist)
     if repo_name not in modlist:
@@ -631,11 +658,12 @@ def _rm(repo_name, modlist=None, progress_cb=None, cancel_event=None, log_cb=Non
         bmod_conf.save()
         return
 
-    my_priority = bmod_conf.priority_of_tag(tag)
+    my_priority = bmod_conf.priority_of(repo_name)
     my_files = set(bmod_conf.load_manifest(repo_name))
     ownership = bmod_conf.build_ownership()
 
-    # path -> provider repo to restore from (next-best below this mod)
+    # path -> provider repo to restore from (highest-priority mod below
+    # this one that also provides the file; priority = fewer files)
     restore = {}
     delete = []
     for path in sorted(my_files):
@@ -646,26 +674,19 @@ def _rm(repo_name, modlist=None, progress_cb=None, cancel_event=None, log_cb=Non
 
         provider = None
         provider_priority = None
-        for other_tag, other_repo, _ver in bmod_conf.snapshot():
+        for _other_tag, other_repo, _ver in bmod_conf.snapshot():
             if other_repo == repo_name:
                 continue
             if path not in bmod_conf.load_manifest(other_repo):
                 continue
-            prio = bmod_conf.priority_of_tag(other_tag)
-            if prio[0] != my_priority[0]:
-                _log(log_cb, f'[warning] {path}: also provided by {other_repo} '
-                             f'(branch {prio[0]}), branches are not linked - keeping file')
-                provider = other_repo  # sentinel: keep, do not delete/restore
-                provider_priority = prio
-                break
-            if prio[1] < my_priority[1] and (provider_priority is None or prio[1] > provider_priority[1]):
+            prio = bmod_conf.priority_of(other_repo)
+            if prio < my_priority and (provider_priority is None or prio > provider_priority):
                 provider, provider_priority = other_repo, prio
 
         if provider is None:
             delete.append(path)
-        elif provider_priority[0] == my_priority[0]:
+        else:
             restore[path] = provider
-        # else: cross-branch sentinel -> keep file as-is
 
     # Restore first (grouped per provider mod, cache-backed), then delete.
     by_provider = {}

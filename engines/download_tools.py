@@ -52,6 +52,7 @@ __all__ = [
     "extract_archive",
     "fetch_to",
     "ProgressAggregator",
+    "count_archive_files",
 ]
 
 DEFAULT_WORKERS = 4
@@ -233,6 +234,25 @@ def extract_archive(asset_path, pairs, wanted_paths=None, cancel_event=None):
                     raise
                 installed.append(dest_norm)
     return installed
+
+
+def count_archive_files(asset_path, pairs):
+    """How many files *pairs* [(src, dest_dir)] would install from the
+    zip at *asset_path* (non-directory members matching each src).
+
+    Used to predict a mod's manifest size (hence its priority) before
+    installing it.  Raises if the archive cannot be opened.
+    """
+    total = 0
+    with zipfile.ZipFile(asset_path, "r") as zf:
+        names = [n for n in zf.namelist() if not n.endswith("/")]
+        for src, _dest in pairs:
+            src_norm = src.replace("\\", "/").strip("/")
+            total += sum(
+                1 for m in names
+                if m == src_norm or m.startswith(src_norm + "/")
+            )
+    return total
 
 
 # ---------------------------------------------------------------------------
