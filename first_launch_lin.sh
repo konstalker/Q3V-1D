@@ -9,8 +9,13 @@ if ! grep -qx "linux" "$SCRIPT_DIR/engines/mod_tree/branch.txt"; then
     echo "linux" >> "$SCRIPT_DIR/engines/mod_tree/branch.txt"
 fi
 
-chmod +x "./python/setup_python.sh"
-./python/setup_python.sh flaunch.pyw
+# Собираем Rust-лаунчер и запускаем первый запуск (base + моды).
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "Ошибка: не найден cargo. Установите Rust: https://rustup.rs"
+    exit 1
+fi
+cargo build --release --manifest-path ../Cargo.toml || exit 1
+../target/release/q3v1d-launcher first-launch
 
 cd "../"
 

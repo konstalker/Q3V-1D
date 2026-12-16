@@ -7,7 +7,14 @@ if errorlevel 1 (
     echo windows>> "%~dp0engines\mod_tree\branch.txt"
 )
 
-start .\python\setup_python.bat flaunch.pyw
+rem Собираем Rust-лаунчер и запускаем первый запуск (base + моды).
+where cargo >nul 2>nul
+if errorlevel 1 (
+    echo Ошибка: не найден cargo. Установите Rust: https://rustup.rs
+    exit /b 1
+)
+cargo build --release --manifest-path ..\Cargo.toml || exit /b 1
+start ..\target\release\q3v1d-launcher.exe first-launch
 
 cd /d "%~dp0"
 

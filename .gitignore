@@ -1,6 +1,5 @@
+/target/
 /engines/temp_files
-/engines/__pycache__
-/engines/tests/__pycache__/
 engines/cache/
 engines/fake_file.bin
 *.part
@@ -13,7 +12,6 @@ baseq3/pak5.pk3
 baseq3/pak6.pk3
 baseq3/pak7.pk3
 baseq3/pak8.pk3
-/engines/__pycache__
 baseq3/mods/osp/zz-osp-pak0.pk3
 baseq3/mods/osp/zz-osp-pak1.pk3
 baseq3/mods/osp/zz-osp-pak2.pk3
@@ -33,5 +31,4 @@ engines/download_confs/defrag.dconf
 engines/oDFe.x64
 engines/oDFe.vk.x64
 baseq3/mods/defrag/
-engines/python/pyenv/
 /check_priority
