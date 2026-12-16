@@ -19,8 +19,8 @@ use crate::launch_game::{launch as launch_game, DEFAULT_LAUNCH_ARGS};
 use crate::task::{JobResult, TaskEvent, TaskManager};
 use crate::upd::{Modlist, Services};
 use egui::{
-    Align, Align2, Area, Color32, Context, FontFamily, FontId, Id, Layout, RichText, Sense, Stroke,
-    TextureHandle, Vec2, ViewportBuilder, ViewportCommand,
+    Align2, Area, Color32, Context, Direction, FontFamily, FontId, Id, Layout, RichText, Sense,
+    Stroke, TextureHandle, Vec2, ViewportBuilder, ViewportCommand,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -133,9 +133,11 @@ pub fn run(config: Arc<Config>, mode: LaunchMode) -> Result<()> {
     let services = Arc::new(Services::new(config.clone())?);
     let mut viewport = ViewportBuilder::default()
         .with_inner_size([900.0, 600.0])
+        .with_min_inner_size([900.0, 600.0])
+        .with_max_inner_size([900.0, 600.0])
         .with_title("Q3V#1D")
-        .with_decorations(false)
-        .with_resizable(false);
+        .with_clamp_size_to_monitor_size(false)
+        .with_decorations(false);
     if let Some(icon) = load_window_icon(&config.engines_dir.join("icons/b3.png")) {
         viewport = viewport.with_icon(icon);
     }
@@ -182,6 +184,7 @@ struct LauncherApp {
     tback_tex: Option<TextureHandle>,
     tab_icon_tex: Option<TextureHandle>,
 
+    window_size: Vec2,
     tabbar_hovered_prev: bool,
     close_hovered_prev: bool,
     want_close: bool,
@@ -265,6 +268,7 @@ impl LauncherApp {
             back_tex: load_texture(ctx, &icons.join("back.png")),
             tback_tex: load_texture(ctx, &icons.join("tback.png")),
             tab_icon_tex: load_texture(ctx, &icons.join("b3.png")),
+            window_size: Vec2::new(900.0, 600.0),
             tabbar_hovered_prev: false,
             close_hovered_prev: false,
             want_close: false,
@@ -285,10 +289,39 @@ impl LauncherApp {
 
     // -- terminal / window size ------------------------------------------
 
+    /// Resize the window to an exact size. The window is kept
+    /// non-resizable by pinning min/max inner size to the current
+    /// target (900x600 normally, 800x400 with the terminal open,
+    /// like the Python fixed-size windows). `with_resizable(false)`
+    /// must NOT be used for this: it makes the WM ignore
+    /// programmatic `InnerSize` requests entirely.
+    /// Order matters: widen the limits before growing, and shrink
+    /// the size before narrowing the limits.
+    fn set_window_size(&mut self, ctx: &Context, size: Vec2) {
+        if size == self.window_size {
+            return;
+        }
+        // The WM clamps InnerSize requests to the current min/max
+        // hints, so the limit that would block the resize must be
+        // relaxed first: MinInnerSize when shrinking, MaxInnerSize
+        // when growing. The other limit is tightened afterwards.
+        let shrinking = size.x * size.y < self.window_size.x * self.window_size.y;
+        if shrinking {
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
+        }
+        self.window_size = size;
+    }
+
     fn open_terminal(&mut self, ctx: &Context) {
         if !self.terminal_visible {
             self.terminal_visible = true;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(800.0, 400.0)));
+            self.set_window_size(ctx, Vec2::new(800.0, 400.0));
         }
     }
 
@@ -296,7 +329,7 @@ impl LauncherApp {
         if self.terminal_visible {
             self.terminal_visible = false;
             self.progress = None;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(900.0, 600.0)));
+            self.set_window_size(ctx, Vec2::new(900.0, 600.0));
         }
     }
 
@@ -601,12 +634,31 @@ impl LauncherApp {
     fn paint_background(&self, ui: &egui::Ui, tex: &Option<TextureHandle>, darken: u8) {
         let rect = ui.max_rect();
         if let Some(tex) = tex {
-            ui.painter().image(
-                tex.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            // Cover-crop like the Python load_cover_pixmap: scale the
+            // image to fill the rect and crop the overflow centrally,
+            // instead of stretching it.
+            let tex_size = tex.size_vec2();
+            let rect_size = rect.size();
+            let uv = if tex_size.x > 0.0
+                && tex_size.y > 0.0
+                && rect_size.x > 0.0
+                && rect_size.y > 0.0
+            {
+                let tex_aspect = tex_size.x / tex_size.y;
+                let rect_aspect = rect_size.x / rect_size.y;
+                if tex_aspect > rect_aspect {
+                    let frac = rect_aspect / tex_aspect;
+                    let x0 = (1.0 - frac) / 2.0;
+                    egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x0 + frac, 1.0))
+                } else {
+                    let frac = tex_aspect / rect_aspect;
+                    let y0 = (1.0 - frac) / 2.0;
+                    egui::Rect::from_min_max(egui::pos2(0.0, y0), egui::pos2(1.0, y0 + frac))
+                }
+            } else {
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+            };
+            ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
             if darken > 0 {
                 ui.painter().rect_filled(
                     rect,
@@ -630,29 +682,39 @@ impl LauncherApp {
         }
     }
 
-    fn show_tabbar(&mut self, ctx: &Context) {
-        let pointer_near_left = ctx
+    /// The tab bar is always visible on the Launch tab; on the Mods
+    /// tab it slides in only when the pointer is near the left edge
+    /// (or already over the bar), like the Python version.
+    fn tabbar_visible(&self, ctx: &Context) -> bool {
+        if self.tab == Tab::Launch {
+            return true;
+        }
+        let near_left = ctx
             .input(|i| i.pointer.hover_pos())
             .map(|p| p.x < 40.0)
             .unwrap_or(false);
-        let show = self.tab == Tab::Launch || pointer_near_left || self.tabbar_hovered_prev;
-        if !show {
+        near_left || self.tabbar_hovered_prev
+    }
+
+    fn show_tabbar(&mut self, ctx: &Context) {
+        if !self.tabbar_visible(ctx) {
             self.tabbar_hovered_prev = false;
             return;
         }
         let mut hovered = false;
         Area::new(Id::new("tabbar"))
-            .anchor(Align2::LEFT_CENTER, Vec2::new(0.0, 0.0))
+            .anchor(Align2::LEFT_TOP, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(60.0);
                 let frame = egui::Frame::default()
-                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 130))
+                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 160))
                     .inner_margin(4.0);
-                frame.show(ui, |ui| {
+                let resp = frame.show(ui, |ui| {
+                    ui.set_width(52.0);
                     ui.vertical_centered(|ui| {
                         if let Some(tex) = &self.tab_icon_tex {
                             ui.image((tex.id(), Vec2::new(30.0, 30.0)));
                         }
+                        ui.add_space(4.0);
                         let launch_selected = self.tab == Tab::Launch;
                         if ui.selectable_label(launch_selected, "Launch").clicked() {
                             self.tab = Tab::Launch;
@@ -663,7 +725,7 @@ impl LauncherApp {
                         }
                     });
                 });
-                hovered = ui.ui_contains_pointer();
+                hovered = resp.response.hovered();
             });
         self.tabbar_hovered_prev = hovered;
     }
@@ -802,12 +864,20 @@ impl LauncherApp {
                         ui.vertical(|ui| {
                             let btn = egui::Button::new(RichText::new(button_text).size(18.0))
                                 .min_size(Vec2::new(200.0, 60.0));
-                            let resp = if enabled {
-                                ui.add(btn)
-                            } else {
-                                ui.add_enabled(false, btn)
-                            };
-                            if resp.clicked() {
+                            let mut resp_clicked = false;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(200.0, 60.0),
+                                Layout::centered_and_justified(Direction::TopDown),
+                                |ui| {
+                                    let resp = if enabled {
+                                        ui.add(btn)
+                                    } else {
+                                        ui.add_enabled(false, btn)
+                                    };
+                                    resp_clicked = resp.clicked();
+                                },
+                            );
+                            if resp_clicked {
                                 clicked = true;
                             }
                             ui.add_space(4.0);
@@ -832,86 +902,85 @@ impl LauncherApp {
             .frame(egui::Frame::default().fill(Color32::from_rgb(0x2b, 0x2b, 0x2b)))
             .show(ctx, |ui| {
                 self.paint_background(ui, &self.tback_tex.clone(), 140);
+                // Keep the table clear of the overlaying tab bar.
+                let indent = if self.tabbar_visible(ctx) { 64.0 } else { 0.0 };
+                let mut clicked_mod: Option<String> = None;
                 ui.vertical(|ui| {
                     self.drag_strip(ctx, ui);
-                    let mut clicked_mod: Option<String> = None;
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            // Header: Name | Description | Action
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(150.0, 0.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.label(RichText::new("Name").strong());
-                                    },
-                                );
-                                let desc_w = (ui.available_width() - 110.0).max(50.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(desc_w, 0.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.label(RichText::new("Description").strong());
-                                    },
-                                );
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(110.0, 0.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.label(RichText::new("Action").strong());
-                                    },
-                                );
-                            });
-                            ui.separator();
-
+                    ui.horizontal(|ui| {
+                        if indent > 0.0 {
+                            ui.add_space(indent);
+                        }
+                        ui.vertical(|ui| {
                             let empty = Modlist::default();
                             let modlist = self.modlist.as_ref().unwrap_or(&empty);
-                            for (name, info) in modlist.iter() {
-                                let description = info
-                                    .get("description")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let button_text = if name == "scripts" {
-                                    "update"
-                                } else if !self.services.bmod().contains(name) {
-                                    "download"
-                                } else {
-                                    "delete"
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(150.0, 0.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.label(name);
-                                        },
-                                    );
-                                    let desc_w = (ui.available_width() - 110.0).max(50.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(desc_w, 0.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.add(egui::Label::new(description).wrap());
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(110.0, 0.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            if ui.button(button_text).clicked() {
-                                                clicked_mod = Some(name.clone());
-                                            }
-                                        },
-                                    );
+                            let rows: Vec<(String, String, String)> = modlist
+                                .iter()
+                                .map(|(name, info)| {
+                                    let description = info
+                                        .get("description")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let button_text = if name == "scripts" {
+                                        "update"
+                                    } else if !self.services.bmod().contains(name) {
+                                        "download"
+                                    } else {
+                                        "delete"
+                                    }
+                                    .to_string();
+                                    (name.clone(), description, button_text)
+                                })
+                                .collect();
+                            let table = egui_extras::TableBuilder::new(ui)
+                                .column(
+                                    egui_extras::Column::initial(150.0)
+                                        .at_least(80.0)
+                                        .clip(true),
+                                )
+                                .column(egui_extras::Column::remainder().clip(true))
+                                .column(
+                                    egui_extras::Column::initial(110.0)
+                                        .at_least(80.0)
+                                        .clip(true),
+                                )
+                                .resizable(false)
+                                .header(24.0, |mut header| {
+                                    header.col(|ui| {
+                                        ui.strong("Name");
+                                    });
+                                    header.col(|ui| {
+                                        ui.strong("Description");
+                                    });
+                                    header.col(|ui| {
+                                        ui.strong("Action");
+                                    });
                                 });
-                                ui.separator();
-                            }
+                            table.body(|body| {
+                                body.rows(24.0, rows.len(), |mut row| {
+                                    let idx = row.index();
+                                    let (name, description, button_text) = &rows[idx];
+                                    row.col(|ui| {
+                                        ui.label(name.as_str()).on_hover_text(description.as_str());
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(description.as_str())
+                                            .on_hover_text(description.as_str());
+                                    });
+                                    row.col(|ui| {
+                                        if ui.button(button_text.as_str()).clicked() {
+                                            clicked_mod = Some(name.clone());
+                                        }
+                                    });
+                                });
+                            });
                         });
-                    if let Some(name) = clicked_mod {
-                        self.submit_mod_operation(ctx, &name);
-                    }
+                    });
                 });
+                if let Some(name) = clicked_mod {
+                    self.submit_mod_operation(ctx, &name);
+                }
             });
     }
 }
